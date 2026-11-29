@@ -1425,7 +1425,15 @@ local function setupPassThrough()
 	end
 	return api
 end
-local passThrough = setupPassThrough()
+local okPT, passThrough = pcall(setupPassThrough)
+if not okPT then
+	-- if the pass-through part fails, the gun still loads (no teleporting) and the real error is printed
+	warn("[PortalGun] pass-through failed to start: " .. tostring(passThrough))
+	passThrough = {
+		ghosts = {}, oghosts = {}, version = 0, lastTP = {},
+		cloneCharacter = function() return nil end, claimHole = function() end, stop = function() end,
+	}
+end
 
 local gui = Instance.new("ScreenGui")
 gui.Name = "PortalGunUI"
@@ -2940,7 +2948,11 @@ local function setupPortalWindows()
 		end
 	end
 end
-local stopPortalWindows = setupPortalWindows()
+local okPW, stopPortalWindows = pcall(setupPortalWindows)
+if not okPW then
+	warn("[PortalGun] portal windows failed to start: " .. tostring(stopPortalWindows))
+	stopPortalWindows = function() end
+end
 
 local function cleanupThis()
 	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
