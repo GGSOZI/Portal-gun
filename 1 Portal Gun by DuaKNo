@@ -8,7 +8,10 @@ local ContextActionService = game:GetService("ContextActionService")
 local Debris = game:GetService("Debris")
 local lp = Players.LocalPlayer
 
-if _G.PortalGunCleanup then pcall(_G.PortalGunCleanup) end
+-- Running the script again gives you ANOTHER Portal Gun (own portals, own windows); the old one keeps working.
+-- _G.PortalGunCleanup() removes every copy.
+_G.PortalGunCount = (_G.PortalGunCount or 0) + 1
+local INST = _G.PortalGunCount
 
 local conns = {}
 local function track(c) conns[#conns + 1] = c return c end
@@ -25,13 +28,16 @@ local SND_EXECUTE = "rbxassetid://2765274358"
 local SND_GRAVITY, SND_CLICK = "rbxassetid://7449423195", "rbxassetid://5991592592"
 local ROT = CFrame.Angles(0, math.pi, 0)
 
+local TP_DELAY = 0       -- seconds you must be fully inside a portal before it teleports you
+local FLOOR_BOOST = 14   -- extra upward speed when you come out of a floor portal
+local TP_FORWARD = 1.5   -- studs you come out further forward
 local MOMENTUM_GAIN = 0.3
 local MOMENTUM_MAX = 4
 local MOMENTUM_WINDOW = 3
 local MIN_OUT_VERT = 16
 local MIN_OUT_WALL = 12
 local SIM_RADIUS = 2000
-local MAX_SPEED = 220
+local MAX_SPEED = 160
 local PROJ_SPEED = 380
 local ANTI_FALL = true
 local FALL_SAFE = 38
@@ -44,12 +50,16 @@ local portals = { blue = nil, yellow = nil }
 local equipped = false
 local holding = false
 local tool, gun
+local GUN_COUNT = 1  -- guns given per run
+local tools = {}
 local releaseGrab, startGrab
 local lastShot, lastTP = 0, 0
 local lastKey = "blue"
 local boost = 1
 local exitP = nil
 local hud
+local tpEnabled = true  -- T key / TP button turns portal teleporting on and off
+local holeParts = setmetatable({}, { __mode = "k" })  -- wall parts that are temporarily non-colliding
 
 local function playSound(id, speed, vol)
 	local s = Instance.new("Sound")
@@ -66,7 +76,7 @@ local function playEnter()
 end
 
 warn("'Speedy thing goes in, speedy thing comes out.'")
-warn("Controls: LMB: Blue Portal | RMB: Orange Portal | R: Reset Portals | F: Flashlight | E: Grab Unanchored Parts (or use the on-screen buttons)")
+warn("Controls: LMB: Blue Portal | RMB: Orange Portal | R: Reset Portals | F: Flashlight | E: Grab Unanchored Parts | T: Teleport On/Off (or use the on-screen buttons)")
 do
 	local ex = Instance.new("Sound")
 	ex.Name = "GLaDOS was here"
@@ -316,12 +326,12 @@ local function ripple(P)
 	end)
 end
 
-local function newPortal(key, hit)
+local function newPortal(key, hit, lookHint)
 	local n = hit.Normal
 	local pos = hit.Position + n * 0.05
 	local up = Vector3.yAxis
 	if math.abs(n.Y) > 0.9 then
-		local look = C().CFrame.LookVector
+		local look = lookHint or C().CFrame.LookVector
 		local flat = Vector3.new(look.X, 0, look.Z)
 		up = flat.Magnitude > 0.05 and flat.Unit or Vector3.xAxis
 	end
@@ -386,7 +396,7 @@ local function newPortal(key, hit)
 
 	local P = { key = key, part = part, inner = inner, size = Vector3.new(5, 6, 1) }
 	portals[key] = P
-	TweenService:Create(inner, info2, { Size = Vector3.new(4.1, 1.23, 2.5) }):Play()
+	TweenService:Create(inner, info2, { Size = Vector3.new(4.18, 1.267, 2.5) }):Play()  -- fills the whole oval (4.6 x 7.6)
 	TweenService:Create(part, info2, { Size = P.size }):Play()
 	relink()
 	portalBurst(P)
@@ -407,7 +417,7 @@ local function castRay(origin, dir, filter)
 		local isTerrain = inst:IsA("Terrain")
 		local root = (not isTerrain) and inst.AssemblyRootPart or nil
 		local moving = (not isTerrain) and not inst.Anchored and not (root and root.Anchored)
-		if moving or (not inst.CanCollide and not isTerrain) then
+		if moving or (not inst.CanCollide and not isTerrain and not holeParts[inst]) then
 			filter[#filter + 1] = inst
 			rp.FilterDescendantsInstances = filter
 		else
@@ -429,12 +439,106 @@ local function overlapsPortal(o, hit)
 	return (o.part.Position - pos).Magnitude < ((math.abs(n.Y) >= 0.9) and 6 or 5.5)
 end
 
+-- ===== PORTAL-AWARE RAYS =====
+-- Shots and the grab beam keep going through a linked portal and come out of the other one.
+-- where a ray would cross the plane of portal P inside its oval (before travelling maxT)
+local function planeCross(P, o, d, maxT)
+	local pcf = P.part.CFrame
+	local n = pcf.LookVector
+	local dn = d:Dot(n)
+	if dn > -0.02 then return nil end
+	local t = n:Dot(pcf.Position - o) / dn
+	if t <= 0 or t > maxT + 0.3 then return nil end
+	local p = o + d * t
+	local lc = pcf:PointToObjectSpace(p)
+	local nx, ny = lc.X / (PW / 2), lc.Y / (PH / 2)
+	if nx * nx + ny * ny < 1 then return t, p end
+	return nil
+end
+
+-- cast(o, v) -> hit table (needs .Position) or nil. Returns:
+-- hit, points, jumps (jumps[i] = { P, Q } when points i -> i+1 is a portal jump), final direction, transform
+-- (transform maps the real world to where the ray ended up, so cam.CFrame -> the view from the far side)
+local function followPath(origin, dir, maxLen, cast)
+	local pts, jumps = { origin }, {}
+	local acc = CFrame.new()
+	local o, d, left = origin, dir.Unit, maxLen
+	local b, y = portals.blue, portals.yellow
+	for _ = 1, 5 do
+		local hit = cast(o, d * left)
+		local maxT = hit and (hit.Position - o).Magnitude or left
+		local bestP, bestT, bestPos
+		if b and y then
+			for _, P in ipairs({ b, y }) do
+				local t, p = planeCross(P, o, d, maxT)
+				if t and (not bestT or t < bestT) then bestP, bestT, bestPos = P, t, p end
+			end
+		end
+		if not bestP then
+			if hit then
+				pts[#pts + 1] = hit.Position
+				return hit, pts, jumps, d, acc
+			end
+			pts[#pts + 1] = o + d * left
+			return nil, pts, jumps, d, acc
+		end
+		local Q = (bestP == b) and y or b
+		local M = Q.part.CFrame * ROT * bestP.part.CFrame:Inverse()
+		pts[#pts + 1] = bestPos
+		left -= bestT
+		if left < 1 then return nil, pts, jumps, d, acc end
+		d = M:VectorToWorldSpace(d).Unit
+		o = (M * bestPos) + Q.part.CFrame.LookVector * 0.15
+		jumps[#pts] = { P = bestP, Q = Q }
+		pts[#pts + 1] = o
+		acc = M * acc
+	end
+	return nil, pts, jumps, d, acc
+end
+
+-- point `dist` studs along a path (jumps cost nothing). Also returns how many portals it went through.
+local function pathPointAt(pts, jumps, dist)
+	local left, hops = dist, 0
+	for i = 1, #pts - 1 do
+		if jumps[i] then
+			hops += 1
+		else
+			local len = (pts[i + 1] - pts[i]).Magnitude
+			if left <= len then
+				return pts[i]:Lerp(pts[i + 1], len > 0 and left / len or 0), hops
+			end
+			left -= len
+		end
+	end
+	return pts[#pts], hops
+end
+
 local projectiles = {}
 
-local function fireProjectile(key, from, hit)
+local function fireProjectile(key, pts, jumps, hit, finalDir)
 	local col = COLORS[key]
+	local from = pts[1]
 	local goal = hit.Position + hit.Normal * 0.06
-	local dur = math.clamp((goal - from).Magnitude / PROJ_SPEED, 0.04, 1.6)
+	pts[#pts] = goal
+
+	-- the flight is a chain of straight pieces; a portal jump sits between two of them
+	local segs, total = {}, 0
+	for i = 1, #pts - 1 do
+		if jumps[i] then
+			if segs[#segs] then segs[#segs].hop = jumps[i] end
+		else
+			local len = (pts[i + 1] - pts[i]).Magnitude
+			if len > 0.001 then
+				segs[#segs + 1] = { a = pts[i], b = pts[i + 1], len = len, start = total }
+				total += len
+			end
+		end
+	end
+	if #segs == 0 then
+		segs[1] = { a = from, b = goal, len = 0.001, start = 0 }
+		total = 0.001
+	end
+	local dur = math.clamp(total / PROJ_SPEED, 0.04, 1.6)
 
 	local part = Instance.new("Part")
 	part.Name = "PortalShot_" .. key
@@ -482,13 +586,13 @@ local function fireProjectile(key, from, hit)
 
 	playSound(col.shoot, 1, 0.5)
 	projectiles[#projectiles + 1] = {
-		part = part, from = from, goal = goal, dur = dur, t = 0,
+		part = part, segs = segs, total = total, idx = 1, dur = dur, t = 0,
 		land = function()
 			for _, e in ipairs(emitters) do pcall(function() e.Enabled = false end) end
 			light:Destroy()
 			Debris:AddItem(part, 0.8)
 			local o = otherOf(key)
-			if not (o and overlapsPortal(o, hit)) then newPortal(key, hit) end
+			if not (o and overlapsPortal(o, hit)) then newPortal(key, hit, finalDir) end
 		end,
 	}
 end
@@ -498,7 +602,21 @@ track(RunService.Heartbeat:Connect(function(dt)
 		local pr = projectiles[i]
 		pr.t += dt
 		local a = math.min(pr.t / pr.dur, 1)
-		if pr.part.Parent then pr.part.Position = pr.from:Lerp(pr.goal, a) end
+		if pr.part.Parent then
+			local s = a * pr.total
+			local segs = pr.segs
+			local k = pr.idx
+			while k < #segs and s > segs[k].start + segs[k].len do
+				if segs[k].hop then
+					ripple(segs[k].hop.P)
+					ripple(segs[k].hop.Q)
+				end
+				k += 1
+			end
+			pr.idx = k
+			local sg = segs[k]
+			pr.part.Position = sg.a:Lerp(sg.b, math.clamp((s - sg.start) / sg.len, 0, 1))
+		end
 		if a >= 1 then
 			table.remove(projectiles, i)
 			pr.land()
@@ -515,18 +633,19 @@ local function shoot(key, screenPos)
 	local cam = C()
 	screenPos = screenPos or cam.ViewportSize / 2
 	local ray = cam:ViewportPointToRay(screenPos.X, screenPos.Y)
-	local hit = castRay(ray.Origin, ray.Direction * 600, { char, fxFolder })
+	local filter = { char, fxFolder }
+	-- the shot flies through any linked portal it crosses and lands on the far side
+	local hit, pts, jumps, finalDir = followPath(ray.Origin, ray.Direction, 600, function(o, v)
+		return castRay(o, v, filter)
+	end)
 
-	local bad, onPortal = not hit, false
+	local bad = not hit
 	if hit then
 		local head = char:FindFirstChild("Head")
-		if head and (hit.Position - head.Position).Magnitude < 2 then bad = true end
+		if #pts <= 2 and head and (hit.Position - head.Position).Magnitude < 2 then bad = true end
 		if isCharacterPart(hit.Instance) then bad = true end
 		local o = otherOf(key)
-		if o and overlapsPortal(o, hit) then
-			bad = true
-			onPortal = true
-		end
+		if o and overlapsPortal(o, hit) then bad = true end
 	end
 	if bad then return end
 	local hrp = char:FindFirstChild("HumanoidRootPart")
@@ -536,7 +655,8 @@ local function shoot(key, screenPos)
 	else
 		from = (hrp and hrp.Position or cam.CFrame.Position) + cam.CFrame.LookVector * 1.5
 	end
-	fireProjectile(key, from, hit)
+	pts[1] = from
+	fireProjectile(key, pts, jumps, hit, finalDir)
 	muzzleBurst(key)
 	if gun and gun.cyl1 and gun.cyl1.Parent then
 		gun.cyl1.BrickColor = BrickColor.new(COLORS[key].brick)
@@ -610,14 +730,15 @@ local function softLanding(hrp)
 	hrp.AssemblyLinearVelocity = Vector3.new(v.X, -FALL_SAFE, v.Z)
 end
 
-local function teleport(P, Q, hrp)
+local function teleport(P, Q, hrp, exact)
 	local pcf, qcf = P.part.CFrame, Q.part.CFrame
 	local lcf = pcf:ToObjectSpace(hrp.CFrame)
 	local qn = qcf.LookVector
 	local qVert = math.abs(qn.Y) > 0.7
 	local push = qVert and 3.4 or 2.6
+	if exact then push = math.max(lcf.Position.Z, 0.3) + TP_FORWARD end  -- come out exactly as deep as you went in
 	local ly = lcf.Position.Y
-	if not qVert then ly = math.clamp(ly, -2, 2) end
+	if not qVert and not exact then ly = math.clamp(ly, -2, 2) end
 	local newCF = qcf * ROT * CFrame.new(lcf.Position.X, ly, push) * (lcf - lcf.Position)
 
 	local look = newCF.LookVector
@@ -655,62 +776,656 @@ local function teleport(P, Q, hrp)
 		if out < MIN_OUT_WALL then nv = nv + qn * (MIN_OUT_WALL - out) end
 		nv = nv * boost
 	end
+	if qn.Y > 0.7 then nv = nv + Vector3.new(0, FLOOR_BOOST, 0) end
 	if nv.Magnitude > MAX_SPEED then nv = nv.Unit * MAX_SPEED end
+
+	-- turn the camera with you, so you come out looking the right way
+	local cam = C()
+	local Mcam = qcf * ROT * pcf:Inverse()
+	local camLook = Mcam:VectorToWorldSpace(cam.CFrame.LookVector)
+	local camPos = Mcam * cam.CFrame.Position
 
 	hrp.CFrame = CFrame.lookAt(pos, pos + flat.Unit)
 	hrp.AssemblyLinearVelocity = nv
 	hrp.AssemblyAngularVelocity = Vector3.zero
+	pcall(function()
+		if math.abs(camLook.Y) > 0.98 then camLook = (camLook + flat.Unit * 0.25).Unit end
+		cam.CFrame = CFrame.lookAt(camPos, camPos + camLook)
+	end)
 
 	playEnter(Q.key)
 	ripple(P)
 	ripple(Q)
 end
 
-track(RunService.Heartbeat:Connect(function()
+local function claimNetwork()
+	pcall(function() if sethiddenproperty then sethiddenproperty(lp, "SimulationRadius", SIM_RADIUS) end end)
+	pcall(function() lp.MaximumSimulationRadius = SIM_RADIUS end)
+	pcall(function() if setsimulationradius then setsimulationradius(SIM_RADIUS, SIM_RADIUS) end end)
+end
 
-	local char = lp.Character
-	local hrp = char and char:FindFirstChild("HumanoidRootPart")
-	local hum = char and char:FindFirstChildOfClass("Humanoid")
-	if hrp then pcall(softLanding, hrp) end
-	local b, y = portals.blue, portals.yellow
-	if not (hrp and hum and b and y) then exitP = nil return end
+local function ownsPart(root)
+	if isnetworkowner then
+		local ok, r = pcall(isnetworkowner, root)
+		if ok then return r end
+	end
+	return true
+end
 
-	if exitP then
-		local lc = exitP.part.CFrame:PointToObjectSpace(hrp.Position)
-		local vertical = math.abs(exitP.part.CFrame.LookVector.Y) > 0.7
-		if math.abs(lc.X) > PW / 2 + 0.5 or math.abs(lc.Y) > PH / 2 + 0.5
-			or -lc.Z > (vertical and 5 or 3.2) or lc.Z > 1 then
-			exitP = nil
+-- ===== PASS-THROUGH TELEPORT =====
+-- You no longer teleport the moment you touch a portal. Walk (or fall) into it and the wall
+-- behind it stops blocking you; whatever part of your body is inside sticks out of the other
+-- portal and moves with you. You teleport once your whole body is inside (or your camera goes in).
+-- Loose parts and NPCs get the same treatment: the piece that is inside shows up on the other
+-- side, and the whole thing swaps sides once its center is through.
+local function setupPassThrough()
+	local api = { ghosts = {}, version = 0, lastTP = setmetatable({}, { __mode = "k" }) }
+	local ghostFolder = Instance.new("Folder")
+	ghostFolder.Name = "PortalGunGhosts"
+	ghostFolder.Parent = workspace
+	api.folder = ghostFolder
+
+	local function anchorClone(p)
+		p.Anchored = true
+		p.CanCollide = false
+		p.CanQuery = false
+		p.CanTouch = false
+		p.CastShadow = false
+	end
+
+	-- whole-character copy: keeps the Humanoid, clothes, body colors, face,
+	-- accessories and body shape. Returns the copy and a map real part -> copied part.
+	local function cloneCharacter(model)
+		local origs = model:GetDescendants()
+		local saved = { [model] = model.Archivable }
+		pcall(function()
+			model.Archivable = true
+			for _, d in ipairs(origs) do
+				saved[d] = d.Archivable
+				d.Archivable = true
+			end
+		end)
+		local ok, cl = pcall(function() return model:Clone() end)
+		for inst, a in pairs(saved) do pcall(function() inst.Archivable = a end) end
+		if not ok or not cl then return nil end
+
+		-- match each copied part to its real part by its path inside the model
+		local function relPath(inst, root)
+			local names = {}
+			local cur = inst
+			while cur and cur ~= root do
+				table.insert(names, 1, cur.Name)
+				cur = cur.Parent
+			end
+			return table.concat(names, "/")
+		end
+		local byPath = {}
+		for _, d in ipairs(origs) do
+			if d:IsA("BasePart") then
+				local k = relPath(d, model)
+				byPath[k] = byPath[k] or {}
+				table.insert(byPath[k], d)
+			end
+		end
+		local clones = cl:GetDescendants()
+		local map, mapped = {}, {}
+		for _, c in ipairs(clones) do
+			if c:IsA("BasePart") then
+				local list = byPath[relPath(c, cl)]
+				if list and #list > 0 then
+					map[table.remove(list, 1)] = c
+					mapped[c] = true
+				end
+			end
+		end
+		for _, d in ipairs(clones) do
+			pcall(function()
+				if d:IsA("BaseScript") or d:IsA("ModuleScript") or d:IsA("Sound") or d:IsA("Constraint")
+					or d:IsA("BodyMover") or d:IsA("ParticleEmitter") or d:IsA("Light")
+					or d:IsA("BillboardGui") or d:IsA("ForceField") or d:IsA("Highlight") then
+					d:Destroy()
+				elseif d:IsA("JointInstance") then
+					d.Enabled = false   -- every part is placed by hand instead
+				elseif d:IsA("BasePart") then
+					anchorClone(d)
+					if not mapped[d] then d.Transparency = 1 end
+				elseif d:IsA("Humanoid") then
+					d.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+					d.HealthDisplayType = Enum.HumanoidHealthDisplayType.AlwaysOff
+					d.BreakJointsOnDeath = false
+					d:SetStateEnabled(Enum.HumanoidStateType.Dead, false)
+				end
+			end)
+		end
+		return cl, map
+	end
+	api.cloneCharacter = cloneCharacter
+
+	local function extAlong(part, n)
+		local cf, s = part.CFrame, part.Size
+		return (math.abs(cf.RightVector:Dot(n)) * s.X
+			+ math.abs(cf.UpVector:Dot(n)) * s.Y
+			+ math.abs(cf.LookVector:Dot(n)) * s.Z) * 0.5
+	end
+
+	-- how deep a part is INSIDE a portal (positive = past the portal surface)
+	local function depthRange(part, pcf)
+		local n = pcf.LookVector
+		local z = -n:Dot(part.Position - pcf.Position)
+		local e = extAlong(part, n)
+		return z - e, z + e
+	end
+
+	-- walls behind a portal stop colliding while you're lined up with it
+	local wallState, holeOwners = {}, {}
+	local function openHole(P)
+		if holeOwners[P] then return end
+		holeOwners[P] = {}
+		local pcf = P.part.CFrame
+		local fwd = pcf.LookVector
+		local params = OverlapParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		params.FilterDescendantsInstances = { C(), fxFolder, ghostFolder, lp.Character }
+		params.MaxParts = 80
+		local ok, box = pcall(function()
+			return workspace:GetPartBoundsInBox(pcf * CFrame.new(0, 0, 4), Vector3.new(PW + 0.6, PH + 0.6, 8), params)
+		end)
+		if not ok then return end
+		for _, part in ipairs(box) do
+			-- only parts that sit behind the portal (floors reaching out in front stay solid)
+			if part.CanCollide and part.Anchored and not part:IsA("Terrain")
+				and fwd:Dot(part.Position - pcf.Position) + extAlong(part, fwd) <= 0.35 then
+				local st = wallState[part]
+				if not st then
+					st = { n = 0, orig = part.CanCollide }
+					wallState[part] = st
+				end
+				st.n = st.n + 1
+				part.CanCollide = false
+				holeParts[part] = true
+				table.insert(holeOwners[P], part)
+			end
 		end
 	end
 
-	for _, pair in ipairs({ { b, y }, { y, b } }) do
-		local P, Q = pair[1], pair[2]
-		if P ~= exitP then
-			local pcf = P.part.CFrame
-			local lc = pcf:PointToObjectSpace(hrp.Position)
-			local d = -lc.Z
-			if math.abs(lc.X) < PW / 2 and math.abs(lc.Y) < PH / 2 and d > -0.3 then
-				local n = pcf.LookVector
-				local vn = hrp.AssemblyLinearVelocity:Dot(n)
-				local trig
-				if n.Y > 0.7 then
-					trig = d < 3.6
-				elseif n.Y < -0.7 then
-					trig = d < 3.6 and vn < -2
-				else
-					trig = d < 2.4 and (vn < -2 or hum.MoveDirection:Dot(n) < -0.25)
-				end
-				if trig then
-					teleport(P, Q, hrp)
-					lastTP = os.clock()
-					exitP = Q
-					return
+	local function closeHole(P)
+		local list = holeOwners[P]
+		if not list then return end
+		holeOwners[P] = nil
+		for _, part in ipairs(list) do
+			local st = wallState[part]
+			if st then
+				st.n = st.n - 1
+				if st.n <= 0 then
+					pcall(function() part.CanCollide = st.orig end)
+					wallState[part] = nil
+					holeParts[part] = nil
 				end
 			end
 		end
 	end
-end))
+
+	local function removeGhost(P)
+		local g = api.ghosts[P]
+		if g then
+			pcall(function() g.model:Destroy() end)
+			api.ghosts[P] = nil
+			api.version = api.version + 1
+		end
+	end
+
+	-- the part of you that is inside portal P shows up sticking out of portal Q
+	local function setGhost(P, Q, char)
+		local g = api.ghosts[P]
+		if g and (g.char ~= char or not g.model.Parent) then removeGhost(P) g = nil end
+		if not g then
+			local m, map = cloneCharacter(char)
+			if not m then return end
+			m.Name = "PortalGhost"
+			for _, cl in pairs(map) do cl.CastShadow = true end
+			m.Parent = ghostFolder
+			g = { model = m, map = map, char = char }
+			api.ghosts[P] = g
+			api.version = api.version + 1
+		end
+		local pcf = P.part.CFrame
+		local M = Q.part.CFrame * ROT * pcf:Inverse()
+		for orig, cl in pairs(g.map) do
+			if orig.Parent then
+				cl.CFrame = M * orig.CFrame
+				local _, back = depthRange(orig, pcf)
+				local t = (back > 0) and orig.Transparency or 1
+				if cl.Transparency ~= t then cl.Transparency = t end
+			elseif cl.Transparency ~= 1 then
+				cl.Transparency = 1
+			end
+		end
+	end
+
+	-- body parts that count for "fully inside" (no hats or held tools)
+	local bodyParts, bodyChar, bodyTime = {}, nil, 0
+	local function getBody(char)
+		if char ~= bodyChar or os.clock() - bodyTime > 1 then
+			bodyChar, bodyTime, bodyParts = char, os.clock(), {}
+			for _, d in ipairs(char:GetDescendants()) do
+				if d:IsA("BasePart") and d.Name ~= "HumanoidRootPart"
+					and not d:FindFirstAncestorOfClass("Accessory") and not d:FindFirstAncestorOfClass("Tool") then
+					bodyParts[#bodyParts + 1] = d
+				end
+			end
+		end
+		return bodyParts
+	end
+
+	local prevCamZ = {}
+	local prevLc = {}
+	local inSince = {}
+	local front = {}     -- [portal] = true once you have been in FRONT of it (so walking behind the wall does nothing)
+	local objFront = {}  -- [portal] = weak { [subject] = true } same thing for loose parts / NPCs
+	local lastEvent, lastGround = 0, nil
+	local lastExit = nil
+
+	-- ----- loose parts and NPCs -----
+	local oghosts = {}    -- [portal] = { [subject] = { model, map } }
+	local holdUntil = {}  -- [portal] = time until its wall hole is kept open for something coming through
+	api.oghosts = oghosts
+	api.claimHole = function(P, secs)
+		holdUntil[P] = math.max(holdUntil[P] or 0, os.clock() + (secs or 0.4))
+	end
+
+	local function dropObjGhost(P, subject)
+		local list = oghosts[P]
+		local g = list and list[subject]
+		if g then
+			pcall(function() g.model:Destroy() end)
+			list[subject] = nil
+			api.version = api.version + 1
+		end
+	end
+
+	local function clearObjGhosts(P)
+		local list = oghosts[P]
+		if not list then return end
+		for subject in pairs(list) do dropObjGhost(P, subject) end
+		oghosts[P] = nil
+	end
+
+	local function clearAll()
+		for P in pairs(api.ghosts) do removeGhost(P) end
+		for P in pairs(oghosts) do clearObjGhosts(P) end
+		for P in pairs(holeOwners) do closeHole(P) end
+	end
+
+	-- the Model with a Humanoid a part belongs to (NPCs and dummies), or nil
+	local hmCache = setmetatable({}, { __mode = "k" })
+	local function humanoidModel(part)
+		local c = hmCache[part]
+		if c ~= nil then return c or nil end
+		local found = false
+		local m = part:FindFirstAncestorOfClass("Model")
+		while m do
+			if m:FindFirstChildOfClass("Humanoid") then found = m break end
+			m = m:FindFirstAncestorOfClass("Model")
+		end
+		hmCache[part] = found
+		return found or nil
+	end
+
+	-- every part that moves together with a subject (NPC model, or a welded group of loose parts)
+	local groupCache = setmetatable({}, { __mode = "k" })
+	local function groupOf(subject, isModel, root)
+		local now = os.clock()
+		local gc = groupCache[subject]
+		if gc and now - gc.t < 0.6 then return gc.list end
+		local list = {}
+		if isModel then
+			for _, d in ipairs(subject:GetDescendants()) do
+				if d:IsA("BasePart") and not d:FindFirstAncestorOfClass("Tool") then list[#list + 1] = d end
+			end
+		else
+			local ok, conn = pcall(function() return root:GetConnectedParts(true) end)
+			list = (ok and conn) or { root }
+		end
+		if #list > 70 then
+			local cut = {}
+			for i = 1, 70 do cut[i] = list[i] end
+			list = cut
+		end
+		groupCache[subject] = { t = now, list = list }
+		return list
+	end
+
+	-- a copy of the subject that is shown on the other side of the portal
+	local function buildObjGhost(subject, isModel, list)
+		if isModel then
+			local m, map = cloneCharacter(subject)
+			if not m then return nil end
+			m.Name = "PortalGhostObj"
+			for _, cl in pairs(map) do cl.CastShadow = true end
+			return { model = m, map = map }
+		end
+		local holder = Instance.new("Model")
+		holder.Name = "PortalGhostObj"
+		local map = {}
+		for _, bp in ipairs(list) do
+			local ok, cl = pcall(function()
+				local arch = bp.Archivable
+				bp.Archivable = true
+				local c = bp:Clone()
+				bp.Archivable = arch
+				return c
+			end)
+			if ok and cl then
+				for _, ch in ipairs(cl:GetChildren()) do
+					if not (ch:IsA("DataModelMesh") or ch:IsA("SurfaceAppearance") or ch:IsA("Decal") or ch:IsA("Texture")) then
+						ch:Destroy()
+					end
+				end
+				anchorClone(cl)
+				cl.CastShadow = true
+				cl.Parent = holder
+				map[bp] = cl
+			end
+		end
+		return { model = holder, map = map }
+	end
+
+	-- swap sides: the exact same transform on every part, velocity turned to match
+	local function moveSubject(M, key, isModel, root, qn, P, Q)
+		local Mrot = M - M.Position
+		local roots = {}
+		if isModel then
+			for _, d in ipairs(key:GetDescendants()) do
+				if d:IsA("BasePart") then
+					local ar = d.AssemblyRootPart
+					if ar and not ar.Anchored then roots[ar] = true end
+				end
+			end
+		end
+		roots[root.AssemblyRootPart or root] = true
+		local vels = {}
+		for r in pairs(roots) do vels[r] = r.AssemblyLinearVelocity end
+		local rv = vels[root.AssemblyRootPart or root] or Vector3.zero
+		local out = (Mrot * rv):Dot(qn)
+		local kick = (out < 4) and qn * (4 - out) or Vector3.zero
+		if isModel then
+			key:PivotTo(M * key:GetPivot())
+		else
+			root.CFrame = M * root.CFrame
+		end
+		local t = os.clock()
+		for r, v in pairs(vels) do
+			if r.Parent then
+				local nv = Mrot * v + kick
+				if nv.Magnitude > MAX_SPEED then nv = nv.Unit * MAX_SPEED end
+				r.AssemblyLinearVelocity = nv
+				r.AssemblyAngularVelocity = Vector3.zero
+				api.lastTP[r] = { t = t, P = P, Q = Q }
+			end
+		end
+	end
+
+	local lockT = setmetatable({}, { __mode = "k" })
+	local objParams = OverlapParams.new()
+	objParams.FilterType = Enum.RaycastFilterType.Exclude
+	objParams.MaxParts = 200
+	local lastFx = 0
+
+	-- what is going into portal P (coming out of Q)
+	local function stepObjects(P, Q, now)
+		local pcf = P.part.CFrame
+		local n = pcf.LookVector
+		local M = Q.part.CFrame * ROT * pcf:Inverse()
+		local ex = { fxFolder, ghostFolder }
+		for _, pl in ipairs(Players:GetPlayers()) do
+			if pl.Character then ex[#ex + 1] = pl.Character end
+		end
+		objParams.FilterDescendantsInstances = ex
+
+		local ok, found = pcall(function()
+			return workspace:GetPartBoundsInBox(pcf * CFrame.new(0, 0, 0.5), Vector3.new(PW + 2, PH + 2, 11), objParams)
+		end)
+		local subs, order = {}, {}
+		if ok then
+			for _, p in ipairs(found) do
+				if not p:IsA("Terrain") and not p.Anchored then
+					local root = p.AssemblyRootPart
+					if root and not root.Anchored then
+						local model = humanoidModel(p)
+						local key = model or root
+						if not subs[key] then
+							subs[key] = { model = model, root = root }
+							order[#order + 1] = key
+						end
+					end
+				end
+			end
+		end
+
+		local list = oghosts[P]
+		if not list then
+			list = {}
+			oghosts[P] = list
+		end
+		local seen = {}
+		for i = 1, math.min(#order, 8) do
+			local key = order[i]
+			local sub = subs[key]
+			local model = sub.model
+			local root = sub.root
+			if model then root = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart or root end
+			if root and root.Parent and not root.Anchored then
+				local group = groupOf(key, model ~= nil, root)
+				local lc = pcf:PointToObjectSpace(root.Position)
+				local rx, ry = lc.X / (PW / 2 + 0.4), lc.Y / (PH / 2 + 0.4)
+				local rootIn = rx * rx + ry * ry < 1
+				local approaching = root.AssemblyLinearVelocity:Dot(n) < -1
+
+				-- is any piece of it already behind the portal surface?
+				local past = false
+				for _, bp in ipairs(group) do
+					if bp.Parent then
+						local _, back = depthRange(bp, pcf)
+						if back > 0.05 then
+							local pl = pcf:PointToObjectSpace(bp.Position)
+							if math.abs(pl.X) < PW / 2 + 1.2 and math.abs(pl.Y) < PH / 2 + 1.2 then
+								past = true
+								break
+							end
+						end
+					end
+				end
+				local near = rootIn and lc.Z > -2.2 and lc.Z < 5
+				local ofr = objFront[P]
+				if not ofr then
+					ofr = setmetatable({}, { __mode = "k" })
+					objFront[P] = ofr
+				end
+				local ox, oy = lc.X / (PW / 2 + 1.5), lc.Y / (PH / 2 + 1.5)
+				if ox * ox + oy * oy >= 1 then ofr[key] = false elseif lc.Z < -0.2 then ofr[key] = true end
+				if not ofr[key] then
+					past = false
+					near = false
+					rootIn = false
+				end
+				if past or (near and approaching) then api.claimHole(P, 0.5) end
+
+				if tpEnabled and rootIn and lc.Z >= 0.35 and now - (lockT[root] or 0) > 0 and ownsPart(root) then
+					-- its center is through: it now lives on the other side
+					lockT[root] = now
+					openHole(Q)
+					api.claimHole(Q, 0.6)
+					dropObjGhost(P, key)
+					moveSubject(M, key, model ~= nil, root, Q.part.CFrame.LookVector, P, Q)
+					if now - lastFx > 0.25 then
+						lastFx = now
+						ripple(P)
+						ripple(Q)
+						playEnter()
+					end
+				elseif past and (rootIn or near) then
+					seen[key] = true
+					local g = list[key]
+					if g and not g.model.Parent then
+						dropObjGhost(P, key)
+						g = nil
+					end
+					if not g then
+						g = buildObjGhost(key, model ~= nil, group)
+						if g then
+							g.model.Parent = ghostFolder
+							list[key] = g
+							api.version = api.version + 1
+						end
+					end
+					if g then
+						for orig, cl in pairs(g.map) do
+							if orig.Parent then
+								cl.CFrame = M * orig.CFrame
+								local _, back = depthRange(orig, pcf)
+								local t = (back > 0.05) and orig.Transparency or 1
+								if cl.Transparency ~= t then cl.Transparency = t end
+							elseif cl.Transparency ~= 1 then
+								cl.Transparency = 1
+							end
+						end
+					end
+				end
+			end
+		end
+		for key in pairs(list) do
+			if not seen[key] then dropObjGhost(P, key) end
+		end
+	end
+
+	local warnedObj = false
+	track(RunService.Heartbeat:Connect(function()
+		local char = lp.Character
+		local hrp = char and char:FindFirstChild("HumanoidRootPart")
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if hrp then pcall(softLanding, hrp) end
+
+		-- forget portals that were closed or replaced
+		for P in pairs(api.ghosts) do if portals[P.key] ~= P then removeGhost(P) end end
+		for P in pairs(holeOwners) do if portals[P.key] ~= P then closeHole(P) end end
+		for P in pairs(oghosts) do if portals[P.key] ~= P then clearObjGhosts(P) end end
+		for P in pairs(holdUntil) do if portals[P.key] ~= P then holdUntil[P] = nil end end
+
+		local b, y = portals.blue, portals.yellow
+		if not tpEnabled or not (b and y) then
+			clearAll()
+			return
+		end
+
+		local now = os.clock()
+		for _, pair in ipairs({ { b, y }, { y, b } }) do
+			local okO, errO = pcall(stepObjects, pair[1], pair[2], now)
+			if not okO and not warnedObj then
+				warnedObj = true
+				warn("[Portal objects] " .. tostring(errO))
+			end
+		end
+
+		if not (hrp and hum) or hum.Health <= 0 then
+			for P in pairs(api.ghosts) do removeGhost(P) end
+			for P in pairs(holeOwners) do
+				if not (holdUntil[P] and holdUntil[P] > now) then closeHole(P) end
+			end
+			return
+		end
+
+		local body = getBody(char)
+		local camPos = C().CFrame.Position
+		for _, pair in ipairs({ { b, y }, { y, b } }) do
+			local P, Q = pair[1], pair[2]
+			local pcf = P.part.CFrame
+			local lc = pcf:PointToObjectSpace(hrp.Position)
+			local nx, ny = lc.X / (PW / 2 + 0.4), lc.Y / (PH / 2 + 0.4)
+			local speed = hrp.AssemblyLinearVelocity.Magnitude
+			local inOval = nx * nx + ny * ny < 1 and lc.Z > -4.5 - math.min(speed * 0.1, 20) and lc.Z < 6 + math.min(speed * 0.15, 30)
+			-- floor portal you just came out of: landing next to it must not open the floor under you.
+			-- It only opens if you really fall into it.
+			if pcf.LookVector.Y > 0.7 and P == lastExit and now - lastTP < 2.5 then
+				local sx, sy = lc.X / (PW / 2), lc.Y / (PH / 2)
+				if not (sx * sx + sy * sy < 1 and hrp.AssemblyLinearVelocity.Y < -3) then inOval = false end
+			end
+			local fx, fy = lc.X / (PW / 2 + 1.5), lc.Y / (PH / 2 + 1.5)
+			if fx * fx + fy * fy >= 1 then front[P] = false elseif lc.Z < -0.2 then front[P] = true end
+			if not front[P] then inOval = false end
+
+			-- fast movers can jump over the whole portal box in one frame: test the path, not just the spot
+			local pl0 = prevLc[P]
+			prevLc[P] = lc
+			local crossed = false
+			if pl0 and pl0.Z < 0 and lc.Z >= 0 then
+				local k = pl0.Z / (pl0.Z - lc.Z)
+				local ax = (pl0.X + (lc.X - pl0.X) * k) / (PW / 2 + 0.4)
+				local ay = (pl0.Y + (lc.Y - pl0.Y) * k) / (PH / 2 + 0.4)
+				crossed = ax * ax + ay * ay < 1
+			end
+			if inOval or crossed then lastEvent = now end
+
+			if inOval or (holdUntil[P] and holdUntil[P] > now) then openHole(P) else closeHole(P) end
+
+			local anyIn, allIn = false, #body > 0
+			for _, part in ipairs(body) do
+				local front, back = depthRange(part, pcf)
+				if back > 0.05 then anyIn = true end
+				if front < 0 then allIn = false end
+			end
+
+			local cz = pcf:PointToObjectSpace(camPos)
+			local prev = prevCamZ[P]
+			prevCamZ[P] = cz.Z
+			local cx, cy = cz.X / (PW / 2 + 0.4), cz.Y / (PH / 2 + 0.4)
+			local camIn = front[P] and prev and cz.Z > prev and cz.Z >= -0.2 and cz.Z < 4 and cx * cx + cy * cy < 1  -- camera reaches the portal: go now, before you can see inside the wall
+
+			local ready = allIn or (camIn and anyIn)
+			if inOval and ready then
+				inSince[P] = inSince[P] or now
+			else
+				inSince[P] = nil
+			end
+			local waited = inSince[P] and now - inSince[P] >= TP_DELAY
+			if (inOval or crossed or camIn) and os.clock() - lastTP >= 0 and (waited or camIn or (crossed and speed > 50)) then
+				inSince[P], inSince[Q] = nil, nil
+				removeGhost(P)
+				if Q.part.CFrame.LookVector.Y < 0.7 then   -- a floor exit needs no hole: you leave upwards
+					openHole(Q)   -- so you don't get stuck in the wall you come out of
+					api.claimHole(Q, 0.8)
+				end
+				lastExit = Q
+				teleport(P, Q, hrp, true)
+				lastTP = os.clock()
+				lastEvent = lastTP
+				prevCamZ[P], prevCamZ[Q] = nil, nil
+				prevLc[P], prevLc[Q] = nil, nil
+				front[P], front[Q] = nil, nil
+				return
+			end
+
+			if inOval and anyIn then setGhost(P, Q, char) else removeGhost(P) end
+		end
+
+		-- safety net: if you end up under the floor right after using a portal, put you back on the last ground
+		local holeOpen = next(holeOwners) ~= nil
+		if not holeOpen and hum.FloorMaterial ~= Enum.Material.Air then
+			lastGround = hrp.Position
+		elseif not holeOpen and lastGround and now - lastEvent < 3 and hrp.Position.Y < lastGround.Y - 30
+			and hrp.AssemblyLinearVelocity.Y < -40 then
+			hrp.CFrame = CFrame.new(lastGround + Vector3.new(0, 4, 0)) * (hrp.CFrame - hrp.CFrame.Position)
+			hrp.AssemblyLinearVelocity = Vector3.zero
+			lastEvent = 0
+		end
+	end))
+
+	api.stop = function()
+		clearAll()
+		pcall(function() ghostFolder:Destroy() end)
+	end
+	return api
+end
+local passThrough = setupPassThrough()
 
 local gui = Instance.new("ScreenGui")
 gui.Name = "PortalGunUI"
@@ -757,167 +1472,56 @@ for name, img in pairs({
 	states[name] = l
 end
 
+-- teleport on/off pill (keyboard / mouse players; touch players get the on-screen TP button)
+local tpPill = Instance.new("TextButton")
+tpPill.Name = "TeleportToggle"
+tpPill.AnchorPoint = Vector2.new(0, 0.5)
+tpPill.Position = UDim2.new(0, 12, 0.5, 0)
+tpPill.Size = UDim2.fromOffset(132, 34)
+tpPill.BackgroundColor3 = Color3.fromRGB(28, 31, 38)
+tpPill.BackgroundTransparency = 0.12
+tpPill.BorderSizePixel = 0
+tpPill.Font = Enum.Font.GothamMedium
+tpPill.TextSize = 14
+tpPill.TextColor3 = Color3.fromRGB(235, 238, 245)
+tpPill.AutoButtonColor = true
+tpPill.Visible = false
+tpPill.Parent = gui
+do
+	local pc = Instance.new("UICorner")
+	pc.CornerRadius = UDim.new(0, 8)
+	pc.Parent = tpPill
+end
+local tpStroke = Instance.new("UIStroke")
+tpStroke.Thickness = 1.5
+tpStroke.Parent = tpPill
+local function refreshTpPill()
+	tpPill.Text = tpEnabled and "Teleport: ON" or "Teleport: OFF"
+	tpStroke.Color = tpEnabled and Color3.fromRGB(80, 220, 130) or Color3.fromRGB(235, 90, 90)
+end
+refreshTpPill()
+
 hud = function()
 	local b, y = portals.blue ~= nil, portals.yellow ~= nil
 	cross.Visible = equipped and not holding
+	tpPill.Visible = equipped and not (UIS.TouchEnabled and not UIS.KeyboardEnabled)
 	states.NoPortals.Visible = not b and not y
 	states.OnlyBlue.Visible = b and not y
 	states.OnlyOrange.Visible = y and not b
 	states.BothPortals.Visible = b and y
 end
 
-local function claimNetwork()
-	pcall(function() if sethiddenproperty then sethiddenproperty(lp, "SimulationRadius", SIM_RADIUS) end end)
-	pcall(function() lp.MaximumSimulationRadius = SIM_RADIUS end)
-	pcall(function() if setsimulationradius then setsimulationradius(SIM_RADIUS, SIM_RADIUS) end end)
-end
-
-local function ownsPart(root)
-	if isnetworkowner then
-		local ok, r = pcall(isnetworkowner, root)
-		if ok then return r end
-	end
-	return true
-end
-
-local function partTriggers(P, root)
-	local pcf = P.part.CFrame
-	local lc = pcf:PointToObjectSpace(root.Position)
-	if math.abs(lc.X) >= PW / 2 or math.abs(lc.Y) >= PH / 2 then return false end
-	local n = pcf.LookVector
-	local r, sz = root.CFrame, root.Size
-	local ext = (math.abs(r.RightVector:Dot(n)) * sz.X + math.abs(r.UpVector:Dot(n)) * sz.Y + math.abs(r.LookVector:Dot(n)) * sz.Z) / 2
-	local d = -lc.Z
-	if d < -0.5 then return false end
-	local vn = root.AssemblyLinearVelocity:Dot(n)
-	if n.Y > 0.7 then
-		return d < ext + 2.6
-	elseif n.Y < -0.7 then
-		return d < ext + 2.6 and vn < -1
-	end
-	return d < ext + 1.4 and vn < -1.5
-end
-
-local function teleportPart(P, Q, root)
-	local pcf, qcf = P.part.CFrame, Q.part.CFrame
-	local lcf = pcf:ToObjectSpace(root.CFrame)
-	local qn = qcf.LookVector
-	local qVert = math.abs(qn.Y) > 0.7
-	local ext = math.max(root.Size.Magnitude / 2, 1)
-	local push = ext + (qVert and 1.2 or 0.8)
-	local ly = lcf.Position.Y
-	if not qVert then ly = math.clamp(ly, -2, 2) end
-	local newCF = qcf * ROT * CFrame.new(lcf.Position.X, ly, push) * (lcf - lcf.Position)
-
-	local model = root:FindFirstAncestorOfClass("Model")
-	local hum = model and model:FindFirstChildOfClass("Humanoid")
-	if hum then
-		local lk = newCF.LookVector
-		local flat = Vector3.new(lk.X, 0, lk.Z)
-		if flat.Magnitude < 0.2 then
-			local ol = root.CFrame.LookVector
-			flat = Vector3.new(ol.X, 0, ol.Z)
-		end
-		if flat.Magnitude < 0.05 then flat = Vector3.new(0, 0, -1) end
-		newCF = CFrame.lookAt(newCF.Position, newCF.Position + flat.Unit)
-	end
-
-	if qn.Y > -0.7 then
-		local rp = RaycastParams.new()
-		rp.FilterType = Enum.RaycastFilterType.Exclude
-		rp.FilterDescendantsInstances = { fxFolder, model or root }
-		local pos = newCF.Position
-		local g = workspace:Raycast(pos + Vector3.new(0, 2, 0), Vector3.new(0, -10, 0), rp)
-		if g and pos.Y - ext < g.Position.Y then
-			newCF = newCF + Vector3.new(0, (g.Position.Y + ext) - pos.Y, 0)
-		end
-	end
-
-	local v = root.AssemblyLinearVelocity
-	local nv = qcf:VectorToWorldSpace(ROT:VectorToWorldSpace(pcf:VectorToObjectSpace(v)))
-	local out = nv:Dot(qn)
-	local minOut = qVert and 10 or 8
-	if out < minOut then nv = nv + qn * (minOut - out) end
-	if nv.Magnitude > MAX_SPEED then nv = nv.Unit * MAX_SPEED end
-
-	root.CFrame = newCF
-	root.AssemblyLinearVelocity = nv
-	root.AssemblyAngularVelocity = Vector3.zero
-end
-
-local objOP = OverlapParams.new()
-objOP.FilterType = Enum.RaycastFilterType.Exclude
-local objLock = setmetatable({}, { __mode = "k" })
-local objAcc, fxAcc = 0, 0
-
-track(RunService.Heartbeat:Connect(function(dt)
+track(RunService.Heartbeat:Connect(function()
 	if portals.blue and portals.yellow then claimNetwork() end
-	objAcc += dt
-	fxAcc += dt
-	if objAcc < 0.05 then return end
-	objAcc = 0
-	local b, y = portals.blue, portals.yellow
-	if not (b and y) then return end
-
-	for root, L in pairs(objLock) do
-		if not root.Parent or not L.part.Parent then
-			objLock[root] = nil
-		else
-			local lc = L.part.CFrame:PointToObjectSpace(root.Position)
-			local vertical = math.abs(L.part.CFrame.LookVector.Y) > 0.7
-			if math.abs(lc.X) > PW / 2 + 0.8 or math.abs(lc.Y) > PH / 2 + 0.8
-				or -lc.Z > (vertical and 6 or 4) or lc.Z > 1 then
-				objLock[root] = nil
-			end
-		end
-	end
-
-	local ex = { fxFolder }
-	for _, pl in ipairs(Players:GetPlayers()) do
-		if pl.Character then ex[#ex + 1] = pl.Character end
-	end
-	objOP.FilterDescendantsInstances = ex
-
-	local seen, moved = {}, 0
-	for _, pair in ipairs({ { b, y }, { y, b } }) do
-		local P, Q = pair[1], pair[2]
-		local ok, parts = pcall(function()
-			return workspace:GetPartBoundsInBox(P.part.CFrame * CFrame.new(0, 0, -2.8), Vector3.new(PW + 1, PH + 1, 6), objOP)
-		end)
-		if ok then
-			for _, p in ipairs(parts) do
-				if moved >= 6 then break end
-				if not p:IsA("Terrain") and not p.Anchored then
-					local root = p.AssemblyRootPart
-					if root and not root.Anchored and not seen[root] then
-						seen[root] = true
-						local lock = objLock[root]
-						if not (lock and lock == P) and partTriggers(P, root) and ownsPart(root) then
-							local okT = pcall(teleportPart, P, Q, root)
-							if okT then
-								objLock[root] = Q
-								moved += 1
-								if fxAcc > 0.2 then
-									fxAcc = 0
-									ripple(P)
-									ripple(Q)
-								end
-							end
-						end
-					end
-				end
-			end
-		end
-	end
 end))
 
 local ACT_YELLOW, ACT_BLUE, ACT_REMOVE = "PortalGun_Yellow", "PortalGun_Blue", "PortalGun_Remove"
-local ACT_FLASH, ACT_GRAB = "PortalGun_Flash", "PortalGun_Grab"
+local ACT_FLASH, ACT_GRAB, ACT_TP = "PortalGun_Flash", "PortalGun_Grab", "PortalGun_TP"
 local buttonsBound = false
 local buttonsToken = 0
 
 local buttonConns = {}
-local SLOT_OF = { [ACT_YELLOW] = "yellow", [ACT_BLUE] = "blue", [ACT_REMOVE] = "remove", [ACT_FLASH] = "flash", [ACT_GRAB] = "grab" }
+local SLOT_OF = { [ACT_YELLOW] = "yellow", [ACT_BLUE] = "blue", [ACT_REMOVE] = "remove", [ACT_FLASH] = "flash", [ACT_GRAB] = "grab", [ACT_TP] = "tp" }
 
 local function buttonSize(vp)
 	return math.clamp(math.floor(math.min(vp.X, vp.Y) * 0.13), 50, 80)
@@ -940,6 +1544,8 @@ local function slotCenter(slot, S, vp)
 		return Vector2.new(rightX - S - gap, row2)
 	elseif slot == "grab" then
 		return Vector2.new(rightX - (S + gap) * 2, row2)
+	elseif slot == "tp" then
+		return Vector2.new(rightX - (S + gap) * 3, row2)
 	end
 	return Vector2.new(rightX, row2)
 end
@@ -1029,7 +1635,7 @@ local function unbindButtons()
 	buttonsToken += 1
 	for _, c in ipairs(buttonConns) do pcall(function() c:Disconnect() end) end
 	buttonConns = {}
-	for _, n in ipairs({ ACT_YELLOW, ACT_BLUE, ACT_REMOVE, ACT_FLASH, ACT_GRAB }) do
+	for _, n in ipairs({ ACT_YELLOW, ACT_BLUE, ACT_REMOVE, ACT_FLASH, ACT_GRAB, ACT_TP }) do
 		pcall(function() ContextActionService:UnbindAction(n) end)
 	end
 end
@@ -1038,6 +1644,17 @@ local function setGrabTitle()
 	if not buttonsBound then return end
 	pcall(function() ContextActionService:SetTitle(ACT_GRAB, holding and "Drop" or "Grab") end)
 end
+
+local function tpTitle() return tpEnabled and "TP: On" or "TP: Off" end
+
+-- turns portal teleporting on / off (you, loose parts and NPCs). Portals, views and shots stay.
+local function toggleTP()
+	tpEnabled = not tpEnabled
+	refreshTpPill()
+	if buttonsBound then pcall(function() ContextActionService:SetTitle(ACT_TP, tpTitle()) end) end
+	playSound(SND_CLICK, tpEnabled and 1.15 or 0.8, 0.5)
+end
+track(tpPill.Activated:Connect(toggleTP))
 
 local function toggleFlash()
 	if gun and not holding then
@@ -1065,6 +1682,7 @@ local function bindButtons()
 	ContextActionService:BindAction(ACT_GRAB, act(function()
 		if holding then releaseGrab() else startGrab(true) end
 	end), true)
+	ContextActionService:BindAction(ACT_TP, act(function() toggleTP() end), true)
 
 	watchScreen(token)
 	for _, d in ipairs({
@@ -1073,6 +1691,7 @@ local function bindButtons()
 		{ ACT_REMOVE, "Remove" },
 		{ ACT_FLASH, "Flash" },
 		{ ACT_GRAB, "Grab" },
+		{ ACT_TP, tpTitle() },
 	}) do
 		task.spawn(function()
 			local ok, err = pcall(styleButton, d[1], d[2], token)
@@ -1093,6 +1712,8 @@ track(UIS.InputBegan:Connect(function(input, gp)
 		toggleFlash()
 	elseif input.KeyCode == Enum.KeyCode.E then
 		if holding then releaseGrab() else startGrab() end
+	elseif input.KeyCode == Enum.KeyCode.T then
+		toggleTP()
 	end
 end))
 
@@ -1132,12 +1753,20 @@ local function grabbable(part)
 	return true
 end
 
--- ray (or sphere) through the middle of the screen; unlike the portal shot it does NOT skip loose parts
-local function centerCast(extra, radius)
+-- ray (or sphere) through the middle of the screen (or the mouse) that follows linked portals,
+-- so you can grab things you see through a portal. Unlike the portal shot it does NOT skip loose parts.
+-- returns the same things followPath does
+local function aimTrace(extra, radius, fromCenter)
 	local cam = C()
 	if not cam then return nil end
-	local vp = cam.ViewportSize
-	local ray = cam:ViewportPointToRay(vp.X / 2, vp.Y / 2)
+	local sp
+	if fromCenter then
+		local vp = cam.ViewportSize
+		sp = Vector2.new(vp.X / 2, vp.Y / 2)
+	else
+		sp = UIS:GetMouseLocation()
+	end
+	local ray = cam:ViewportPointToRay(sp.X, sp.Y)
 	local rp = RaycastParams.new()
 	rp.FilterType = Enum.RaycastFilterType.Exclude
 	rp.IgnoreWater = true
@@ -1146,27 +1775,45 @@ local function centerCast(extra, radius)
 	if dragger then ign[#ign + 1] = dragger end
 	if extra then ign[#ign + 1] = extra end
 	rp.FilterDescendantsInstances = ign
-	local dir = ray.Direction * 600
-	if radius then
-		local ok, r = pcall(function() return workspace:Spherecast(ray.Origin, radius, dir, rp) end)
-		return ok and r or nil
-	end
-	return workspace:Raycast(ray.Origin, dir, rp)
+	local calls = 0
+	return followPath(ray.Origin, ray.Direction, 600, function(o, v)
+		calls += 1
+		if radius and calls == 1 then  -- the fat ray only on the first piece (it would hit the exit wall)
+			local ok, r = pcall(function() return workspace:Spherecast(o, radius, v, rp) end)
+			return ok and r or nil
+		end
+		return workspace:Raycast(o, v, rp)
+	end)
 end
 
+local GRAB_RANGE_VIA = 42  -- how far (along the path) you can grab through a portal
+
+local function firstHop(pts, jumps)
+	for i = 1, #pts do
+		if jumps[i] then return jumps[i] end
+	end
+	return nil
+end
+
+-- returns part, hit position, and the portal pair ({ P, Q }) the aim went through (nil if none)
 local function pickTarget(fromCenter, head)
-	local function good(part, pos)
-		return part and pos and grabbable(part) and (pos - head.Position).Magnitude < GRAB_RANGE
+	local function good(hit, pts, jumps)
+		if not (hit and grabbable(hit.Instance)) then return false end
+		if firstHop(pts, jumps) then
+			local len = 0
+			for i = 1, #pts - 1 do
+				if not jumps[i] then len += (pts[i + 1] - pts[i]).Magnitude end
+			end
+			return len < GRAB_RANGE_VIA
+		end
+		return (hit.Position - head.Position).Magnitude < GRAB_RANGE
 	end
-	if not fromCenter then
-		local t = mouse.Target
-		if good(t, mouse.Hit.Position) then return t, mouse.Hit.Position end
-		return nil
+	local hit, pts, jumps = aimTrace(nil, nil, fromCenter)
+	if good(hit, pts, jumps) then return hit.Instance, hit.Position, firstHop(pts, jumps) end
+	if fromCenter then
+		hit, pts, jumps = aimTrace(nil, 1.5, true) -- forgiving aim for touch
+		if good(hit, pts, jumps) then return hit.Instance, hit.Position, firstHop(pts, jumps) end
 	end
-	local r = centerCast(nil, nil)
-	if r and good(r.Instance, r.Position) then return r.Instance, r.Position end
-	r = centerCast(nil, 1.5) -- forgiving aim for touch
-	if r and good(r.Instance, r.Position) then return r.Instance, r.Position end
 	return nil
 end
 
@@ -1268,7 +1915,7 @@ startGrab = function(fromCenter)
 	local char = lp.Character
 	local head = char and char:FindFirstChild("Head")
 	if not head then return end
-	local target, hitPos = pickTarget(fromCenter, head)
+	local target, hitPos, hop0 = pickTarget(fromCenter, head)
 	if not target then return end
 
 	holding = true
@@ -1326,23 +1973,61 @@ startGrab = function(fromCenter)
 
 	buildGrabFX(ball)
 	hud()
+
+	-- through-portal grabbing. side 0 = the object is on your side, 1 = it is on the far side of the pair.
+	-- When the object and where you want it are on different sides, it is pulled into the right portal first
+	-- (the portal then swaps it over) and carried on from there.
+	local side = hop0 and 1 or 0
+	local pair = hop0
+	local seenTP = 0
+	do
+		local rec0 = passThrough.lastTP[target.AssemblyRootPart or target]
+		if rec0 then seenTP = rec0.t end
+	end
+
 	task.spawn(function()
 		local lastClaim = os.clock()
 		while dragger == ball and ball.Parent do
 			local h = lp.Character and lp.Character:FindFirstChild("Head")
 			if not h or not target.Parent then break end
 			local cam = C()
-			local aim
-			if fromCenter then
-				local r = centerCast(target, nil)
-				aim = r and r.Position or (cam.CFrame.Position + cam.CFrame.LookVector * 100)
-			else
-				aim = mouse.Hit.Position
+
+			-- it went through a portal since last frame: it is on the other side now
+			local rec = passThrough.lastTP[target.AssemblyRootPart or target]
+			if rec and rec.t ~= seenTP then
+				seenTP = rec.t
+				side = 1 - side
+				pair = pair or { P = rec.P, Q = rec.Q }
 			end
-			if (aim - h.Position).Magnitude < 0.1 then aim = h.Position + cam.CFrame.LookVector end
-			local cf = CFrame.new(h.Position, aim)
-			mover.Position = (cf + cf.LookVector * 10).Position
-			rot.CFrame = cam.CFrame
+			if pair and (portals[pair.P.key] ~= pair.P or portals[pair.Q.key] ~= pair.Q) then
+				pair = nil
+				side = 0
+			end
+
+			local hitR, pts, jumps, _, acc = aimTrace(target, nil, fromCenter)
+			local hop = pts and firstHop(pts, jumps)
+			if hop then pair = hop end
+			local goal, rotCF = nil, cam.CFrame
+			if hop then
+				local mp, done = pathPointAt(pts, jumps, (cam.CFrame.Position - h.Position).Magnitude + 10)
+				if done % 2 == side then
+					goal = mp
+					if side == 1 then rotCF = acc * cam.CFrame end
+				else
+					local R = (side == 1) and hop.Q or hop.P
+					goal = R.part.Position - R.part.CFrame.LookVector * 1.5
+				end
+			elseif side == 1 and pair then
+				goal = pair.Q.part.Position - pair.Q.part.CFrame.LookVector * 1.5
+			end
+			if not goal then
+				local aim = (hitR and hitR.Position) or (pts and pts[#pts]) or (cam.CFrame.Position + cam.CFrame.LookVector * 100)
+				if (aim - h.Position).Magnitude < 0.1 then aim = h.Position + cam.CFrame.LookVector end
+				local cf = CFrame.new(h.Position, aim)
+				goal = (cf + cf.LookVector * 10).Position
+			end
+			mover.Position = goal
+			rot.CFrame = rotCF
 			animateGrabFX()
 			if os.clock() - lastClaim > 0.5 then
 				lastClaim = os.clock()
@@ -1478,9 +2163,11 @@ local function buildTool(rig)
 	muzzle.Position = Vector3.new(0, -0.1, -2.3)
 	muzzle.Parent = handle
 
-	gun = { handle = handle, cyl1 = cylinder1, cyl2 = cylinder2, gg = gg, light = light, click = click, grav = grav, muzzle = muzzle }
+	local me = { handle = handle, cyl1 = cylinder1, cyl2 = cylinder2, gg = gg, light = light, click = click, grav = grav, muzzle = muzzle }
+	gun = gun or me
 
 	t.Equipped:Connect(function()
+		gun = me
 		equipped = true
 		noCollide(t)
 		task.delay(0.5, function() noCollide(t) end)
@@ -1488,13 +2175,14 @@ local function buildTool(rig)
 		hud()
 	end)
 	t.Unequipped:Connect(function()
+		if gun ~= me then return end
 		equipped = false
 		unbindButtons()
 		releaseGrab()
 		hud()
 	end)
 	t.AncestryChanged:Connect(function()
-		if not t.Parent then
+		if not t.Parent and gun == me then
 			equipped = false
 			unbindButtons()
 			releaseGrab()
@@ -1506,17 +2194,23 @@ end
 
 local function giveTool()
 	local bp = lp:WaitForChild("Backpack")
-	if tool then pcall(function() tool:Destroy() end) end
+	for _, t in ipairs(tools) do pcall(function() t:Destroy() end) end
+	tools = {}
+	gun = nil
 	equipped = false
 	unbindButtons()
 	local hum = lp.Character and lp.Character:FindFirstChildOfClass("Humanoid")
-	tool = buildTool(hum and hum.RigType or Enum.HumanoidRigType.R6)
-	tool.Parent = bp
+	for i = 1, GUN_COUNT do
+		local t = buildTool(hum and hum.RigType or Enum.HumanoidRigType.R6)
+		if INST > 1 or i > 1 then t.Name = "Portal Gun " .. INST .. (i > 1 and ("-" .. i) or "") end
+		t.Parent = bp
+		tools[#tools + 1] = t
+	end
+	tool = tools[1]
 	if hum then
 		hum.Died:Connect(function()
-			releaseGrab()
-			clearPortals()
-			pcall(function() if tool then tool:Destroy() end end)
+			releaseGrab()  -- portals stay when you die
+			for _, t in ipairs(tools) do pcall(function() t:Destroy() end) end
 		end)
 	end
 	hud()
@@ -1524,13 +2218,16 @@ end
 
 do
 	local function gunOff()
-		if not (tool and tool.Parent) then return end
-		for _, d in ipairs(tool:GetDescendants()) do
-			if d:IsA("BasePart") then
-				if d.CanCollide then d.CanCollide = false end
-				if d.CanTouch then d.CanTouch = false end
-				if d.CanQuery then d.CanQuery = false end
-				if not d.Massless then d.Massless = true end
+		for _, t in ipairs(tools) do
+			if t.Parent then
+				for _, d in ipairs(t:GetDescendants()) do
+					if d:IsA("BasePart") then
+						if d.CanCollide then d.CanCollide = false end
+						if d.CanTouch then d.CanTouch = false end
+						if d.CanQuery then d.CanQuery = false end
+						if not d.Massless then d.Massless = true end
+					end
+				end
 			end
 		end
 	end
@@ -1545,7 +2242,6 @@ track(lp.CharacterRemoving:Connect(function()
 end))
 
 track(lp.CharacterAdded:Connect(function()
-	clearPortals()
 	releaseGrab()
 	task.wait(0.6)
 	giveTool()
@@ -1577,14 +2273,692 @@ task.spawn(function()
 	task.spawn(notify, "Portal Gun", "Join Discord server for more\ndiscord.gg/empgqd5qpq")
 end)
 
-_G.PortalGunCleanup = function()
+-- ===== PORTAL WINDOWS: see through one portal to the other side =====
+-- Each portal gets an oval ViewportFrame on its face. Parts in front of the OTHER portal are
+-- cloned into it, and a virtual camera is placed where your eye would be on the other side.
+-- Two layers: a sky layer (the map's real skybox, always fully lit) and the world layer on top.
+-- Runs in its own function so it doesn't add to the main chunk's local limit.
+local function setupPortalWindows()
+	local Lighting = game:GetService("Lighting")
+	local WIN = {
+		OvalClip = true,        -- true: the view is cut into a real oval (no thick colored band). If the view ever
+		                        -- shows up blank on your executor, set this to false (square view, still works)
+		MaxResolution = (UIS.TouchEnabled and not UIS.KeyboardEnabled) and 1024 or 2048,  -- sharpness cap (canvas px tall)
+		ViewRadius = 700,       -- how far around the exit portal gets copied
+		MaxClonedParts = 450,
+		ClonesPerFrame = 25,    -- how fast the view fills in
+		RefreshInterval = 1,  -- how often the copied part list is rebuilt
+		MaxViewDistance = 600,  -- stop drawing when you're farther than this
+		OpenDelay = 0.33,       -- wait for the portal's opening animation
+		SkyDistance = 2400,     -- how far the skybox panels sit from the view camera
+		BlobShadows = true,     -- fake round shadows under players / NPCs in the view
+		FarTerrain = true,      -- draw a simple copy of the terrain (terrain can't be cloned into a view)
+		MinAngular = 0.003,     -- skip parts that would be smaller than ~3 pixels
+	}
+	-- which skybox image goes on which side. If your sky looks turned or flipped,
+	-- swap the prop names around or change the up vectors here.
+	local SKY_FACES = {
+		{ prop = "SkyboxFt", dir = Vector3.new(0, 0, -1), up = Vector3.yAxis },
+		{ prop = "SkyboxBk", dir = Vector3.new(0, 0, 1),  up = Vector3.yAxis },
+		{ prop = "SkyboxLf", dir = Vector3.new(-1, 0, 0), up = Vector3.yAxis },
+		{ prop = "SkyboxRt", dir = Vector3.new(1, 0, 0),  up = Vector3.yAxis },
+		{ prop = "SkyboxUp", dir = Vector3.yAxis,          up = Vector3.new(0, 0, 1) },
+		{ prop = "SkyboxDn", dir = -Vector3.yAxis,         up = Vector3.new(0, 0, -1) },
+	}
+	-- the view fills the WHOLE portal oval (PW x PH); the colored rim is just the thin ring of the portal itself
+	local W, H = PW, PH
+	local RES_STEPS = { 256, 384, 512, 640, 768, 1024, 1280, 1536, 2048 }
+	local quality, dtAvg = 1, 1 / 60  -- auto: drops sharpness when the game gets slow, restores it later
+	local OFFSET = CFrame.new(0, 0, -0.12)  -- view surface, just in front of the portal's inner part
+	local playerGui = lp:WaitForChild("PlayerGui")
+	local windows = {}
+	local SAMPLE = {
+		Vector3.zero,
+		Vector3.new(W / 2, 0, 0), Vector3.new(-W / 2, 0, 0),
+		Vector3.new(0, H / 2, 0), Vector3.new(0, -H / 2, 0),
+	}
+
+	local function canvasFor(res)
+		return Vector2.new(math.floor(res * W / H + 0.5), res)
+	end
+
+	local function anchorClone(p)
+		p.Anchored = true
+		p.CanCollide = false
+		p.CanQuery = false
+		p.CanTouch = false
+		p.CastShadow = false
+	end
+
+	local function makeClone(orig)
+		local ok, cl = pcall(function()
+			local arch = orig.Archivable
+			orig.Archivable = true
+			local c = orig:Clone()
+			orig.Archivable = arch
+			return c
+		end)
+		if not ok or not cl then return nil end
+		for _, ch in ipairs(cl:GetChildren()) do
+			if not (ch:IsA("DataModelMesh") or ch:IsA("SurfaceAppearance") or ch:IsA("Decal") or ch:IsA("Texture")) then
+				ch:Destroy()
+			end
+		end
+		anchorClone(cl)
+		return cl
+	end
+
+	-- players / NPCs: find the model with a Humanoid that a part belongs to
+	local charCacheW = setmetatable({}, { __mode = "k" })
+	local function charOf(part)
+		local c = charCacheW[part]
+		if c ~= nil then return c or nil end
+		local found = false
+		local m = part:FindFirstAncestorOfClass("Model")
+		while m do
+			if m:FindFirstChildOfClass("Humanoid") then found = m break end
+			m = m:FindFirstAncestorOfClass("Model")
+		end
+		charCacheW[part] = found
+		return found or nil
+	end
+
+	local cloneCharacter = passThrough.cloneCharacter
+
+	local function makeShadow()
+		local s = Instance.new("Part")
+		s.Name = "BlobShadow"
+		s.Shape = Enum.PartType.Cylinder
+		s.Size = Vector3.new(0.05, 3.6, 3.6)
+		s.Color = Color3.new(0, 0, 0)
+		s.Material = Enum.Material.SmoothPlastic
+		s.Transparency = 1
+		anchorClone(s)
+		return s
+	end
+
+	local function buildSky(Wd)
+		for _, p in ipairs(Wd.SkyParts) do p.part:Destroy() end
+		Wd.SkyParts = {}
+		local sky = Lighting:FindFirstChildOfClass("Sky")
+		Wd.SkySrc = sky or false
+		if not sky then return end
+		local R = WIN.SkyDistance
+		for _, f in ipairs(SKY_FACES) do
+			local p = Instance.new("Part")
+			p.Name = f.prop
+			p.Size = Vector3.new(R * 2.02, R * 2.02, 1)
+			p.Color = Color3.new(1, 1, 1)
+			p.Material = Enum.Material.SmoothPlastic
+			anchorClone(p)
+			local dec = Instance.new("Decal")
+			dec.Face = Enum.NormalId.Front
+			dec.Texture = sky[f.prop]
+			dec.Parent = p
+			p.Parent = Wd.SkyVF
+			Wd.SkyParts[#Wd.SkyParts + 1] = { part = p, off = CFrame.lookAt(f.dir * R, Vector3.zero, f.up) }
+		end
+	end
+
+	local function round(obj)
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0.5, 0)
+		corner.Parent = obj
+	end
+
+	local function surfacePart(name, cf)
+		local part = Instance.new("Part")
+		part.Name = name
+		part.Size = Vector3.new(W, H, 0.02)
+		part.Transparency = 0.99
+		anchorClone(part)
+		part.CFrame = cf
+		part.Parent = fxFolder
+		return part
+	end
+
+	local function surfaceGui(name, part, canvas)
+		local sg = Instance.new("SurfaceGui")
+		sg.Name = name
+		sg.Face = Enum.NormalId.Front
+		sg.SizingMode = Enum.SurfaceGuiSizingMode.FixedSize
+		sg.CanvasSize = canvas
+		sg.LightInfluence = 0
+		sg.ResetOnSpawn = false
+		sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+		sg.Adornee = part
+		sg.Enabled = false
+		sg.Parent = playerGui
+		return sg
+	end
+
+	local function build(P)
+		local res = 512
+		local part = surfacePart("PortalWindow", P.part.CFrame * OFFSET)
+		local sg = surfaceGui("PortalWindow_" .. P.key, part, canvasFor(res))
+
+		-- the oval: a CanvasGroup with fully rounded corners cuts everything inside it to the oval,
+		-- so the picture needs no colored mask around it
+		local clip = Instance.new(WIN.OvalClip and "CanvasGroup" or "Frame")
+		clip.Name = "Clip"
+		clip.Size = UDim2.fromScale(1, 1)
+		clip.BackgroundTransparency = 1
+		clip.BorderSizePixel = 0
+		clip.ClipsDescendants = true
+		clip.Parent = sg
+		if WIN.OvalClip then round(clip) end
+
+		local skyVF = Instance.new("ViewportFrame")
+		skyVF.Name = "Sky"
+		skyVF.AnchorPoint = Vector2.new(0.5, 0.5)
+		skyVF.BackgroundColor3 = Color3.fromRGB(135, 190, 235)
+		skyVF.BorderSizePixel = 0
+		skyVF.Ambient = Color3.new(1, 1, 1)
+		skyVF.LightColor = Color3.new(0, 0, 0)
+		skyVF.ZIndex = 1
+		skyVF.Parent = clip
+		local skyCam = Instance.new("Camera")
+		pcall(function() skyCam.FieldOfViewMode = Enum.FieldOfViewMode.Vertical end)
+		skyCam.Parent = skyVF
+		skyVF.CurrentCamera = skyCam
+
+		local vf = Instance.new("ViewportFrame")
+		vf.Name = "View"
+		vf.AnchorPoint = Vector2.new(0.5, 0.5)
+		vf.BackgroundTransparency = 1
+		vf.BorderSizePixel = 0
+		vf.ZIndex = 2
+		vf.Parent = clip
+		local wm = Instance.new("WorldModel")
+		wm.Name = "World"
+		wm.Parent = vf
+		local vcam = Instance.new("Camera")
+		pcall(function() vcam.FieldOfViewMode = Enum.FieldOfViewMode.Vertical end)
+		vcam.Parent = vf
+		vf.CurrentCamera = vcam
+
+		local Wd = {
+			P = P, Part = part, Gui = sg, VF = vf, WM = wm, VCam = vcam,
+			SkyVF = skyVF, SkyCam = skyCam, SkyParts = {}, SkySrc = nil,
+			Clones = {}, Chars = {}, Pending = {}, PendingIdx = 1, NextRefresh = 0,
+			Born = os.clock(), Exit = nil, GhostVer = -1,
+			Res = res, PX = res / H, Tiles = {}, TileToken = 0, Movers = {}, PortalCl = {},
+		}
+		buildSky(Wd)
+		return Wd
+	end
+
+	local function showWindow(Wd, on)
+		Wd.Gui.Enabled = on
+		-- hide the black inner part behind the view, bring it back when the view is off
+		local inner = Wd.P.inner
+		if inner and inner.Parent then
+			local t = on and 1 or 0
+			if inner.Transparency ~= t then inner.Transparency = t end
+		end
+	end
+
+	-- sharper when you are close: more canvas pixels per stud
+	local function setRes(Wd, res)
+		if Wd.Res == res then return end
+		Wd.Res = res
+		Wd.PX = res / H
+		Wd.Gui.CanvasSize = canvasFor(res)
+	end
+
+	local function clearClones(Wd)
+		Wd.TileToken += 1
+		for _, c in ipairs(Wd.WM:GetChildren()) do c:Destroy() end
+		Wd.Clones, Wd.Chars, Wd.Pending, Wd.PendingIdx, Wd.NextRefresh = {}, {}, {}, 1, 0
+		Wd.Tiles, Wd.Movers, Wd.PortalCl = {}, {}, {}
+	end
+
+	local function destroyWindow(Wd)
+		Wd.TileToken += 1
+		pcall(function() Wd.Gui:Destroy() end)
+		pcall(function() Wd.Part:Destroy() end)
+	end
+
+	-- copy the map's lighting as closely as a ViewportFrame allows
+	-- (sun/moon direction, brightness, ambient, ColorCorrection tint)
+	local function applyLighting(Wd)
+		local vf = Wd.VF
+		local sun = Lighting:GetSunDirection()
+		local day = math.clamp(sun.Y * 5 + 0.2, 0, 1)
+		local dir = (sun.Y > -0.05) and sun or Lighting:GetMoonDirection()
+		vf.LightDirection = -dir
+
+		local k = math.clamp((0.25 + 0.75 * day) * math.clamp(Lighting.Brightness / 2.5, 0.2, 1.3), 0, 1)
+		local cs = Lighting.ColorShift_Top
+		vf.LightColor = Color3.new(math.min(1, k + cs.R * 0.5), math.min(1, k + cs.G * 0.5), math.min(1, k + cs.B * 0.5))
+
+		local a, o = Lighting.Ambient, Lighting.OutdoorAmbient
+		local base = Color3.new(math.max(a.R, o.R), math.max(a.G, o.G), math.max(a.B, o.B))
+		-- viewports get no sky light or bounce light, so lift the ambient a little
+		vf.Ambient = base:Lerp(Color3.new(1, 1, 1), 0.12 + 0.18 * day)
+
+		local tr, tg, tb, br = 1, 1, 1, 0
+		for _, e in ipairs(Lighting:GetChildren()) do
+			if e:IsA("ColorCorrectionEffect") and e.Enabled then
+				tr, tg, tb = tr * e.TintColor.R, tg * e.TintColor.G, tb * e.TintColor.B
+				br = br + e.Brightness
+			end
+		end
+		local m = math.clamp(1 + br, 0.3, 1)
+		local tint = Color3.new(tr * m, tg * m, tb * m)
+		vf.ImageColor3 = tint
+		Wd.SkyVF.ImageColor3 = tint
+		Wd.SkyVF.BackgroundColor3 = Color3.fromRGB(40, 45, 60):Lerp(Color3.fromRGB(135, 190, 235), day)
+
+		if Wd.SkySrc ~= (Lighting:FindFirstChildOfClass("Sky") or false) then buildSky(Wd) end
+	end
+
+	-- how far a part reaches out in FRONT of the exit portal
+	local function frontReach(part, fwd, center)
+		local cf, s = part.CFrame, part.Size
+		local ext = (math.abs(cf.RightVector:Dot(fwd)) * s.X
+			+ math.abs(cf.UpVector:Dot(fwd)) * s.Y
+			+ math.abs(cf.LookVector:Dot(fwd)) * s.Z) * 0.5
+		return fwd:Dot(cf.Position - center) + ext
+	end
+
+	local function dropChar(Wd, model)
+		local c = Wd.Chars[model]
+		if c then
+			pcall(function() c.clone:Destroy() end)
+			pcall(function() c.shadow:Destroy() end)
+			Wd.Chars[model] = nil
+		end
+	end
+
+	local function refresh(Wd, exitCF)
+		Wd.NextRefresh = os.clock() + WIN.RefreshInterval
+		applyLighting(Wd)
+		local center, fwd = exitCF.Position, exitCF.LookVector
+
+		local params = OverlapParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		params.FilterDescendantsInstances = { C(), fxFolder }
+		params.MaxParts = 6000
+
+		local cand, seenChar = {}, {}
+		local okQ, found = pcall(function()
+			return workspace:GetPartBoundsInRadius(center, WIN.ViewRadius, params)
+		end)
+		for _, part in ipairs(okQ and found or {}) do
+			if not part:IsA("Terrain") then
+				local size = part.Size.Magnitude
+				local dist = (part.Position - center).Magnitude
+				if size > 0.25 and size / math.max(dist, 1) > WIN.MinAngular and frontReach(part, fwd, center) > 0.3 then
+					-- biggest apparent size first, so far buildings win over tiny things nearby
+					local key = -(size / (dist + 12))
+					local ch = charOf(part)
+					if ch then
+						if not seenChar[ch] then
+							seenChar[ch] = true
+							cand[#cand + 1] = { inst = ch, isChar = true, key = -1e6 + dist }
+						end
+					elseif part.Transparency < 0.98 then
+						cand[#cand + 1] = { inst = part, key = key }
+					end
+				end
+			end
+		end
+		table.sort(cand, function(a, b) return a.key < b.key end)
+
+		local limit = math.min(#cand, WIN.MaxClonedParts)
+		local want = {}
+		for i = 1, limit do want[cand[i].inst] = true end
+
+		for orig, cl in pairs(Wd.Clones) do
+			if not want[orig] or not orig:IsDescendantOf(workspace) then
+				cl:Destroy()
+				Wd.Clones[orig] = nil
+				Wd.Movers[orig] = nil
+			else
+				cl.Color = orig.Color
+				cl.Transparency = orig.Transparency
+			end
+		end
+		for model, c in pairs(Wd.Chars) do
+			if not want[model] or not model:IsDescendantOf(workspace)
+				or math.abs(#model:GetDescendants() - c.count) > 2 then
+				dropChar(Wd, model)
+			end
+		end
+
+		local pending = {}
+		for i = 1, limit do
+			local c = cand[i]
+			if not (Wd.Clones[c.inst] or Wd.Chars[c.inst]) then pending[#pending + 1] = c end
+		end
+		Wd.Pending, Wd.PendingIdx = pending, 1
+	end
+
+	local function processPending(Wd)
+		local n = 0
+		while n < WIN.ClonesPerFrame and Wd.PendingIdx <= #Wd.Pending do
+			local c = Wd.Pending[Wd.PendingIdx]
+			Wd.PendingIdx = Wd.PendingIdx + 1
+			local inst = c.inst
+			if inst and inst.Parent and not (Wd.Clones[inst] or Wd.Chars[inst]) then
+				if c.isChar then
+					local cl, map = cloneCharacter(inst)
+					if cl then
+						cl.Parent = Wd.WM
+						local shadow = makeShadow()
+						shadow.Parent = Wd.WM
+						Wd.Chars[inst] = { clone = cl, map = map, shadow = shadow, count = #inst:GetDescendants() }
+					end
+					n = n + 8   -- a whole character costs more than one part
+				else
+					local cl = makeClone(inst)
+					if cl then
+						cl.CFrame = inst.CFrame
+						cl.Parent = Wd.WM
+						Wd.Clones[inst] = cl
+						if not inst.Anchored then Wd.Movers[inst] = cl end
+					end
+					n = n + 1
+				end
+			end
+		end
+	end
+
+	-- Terrain can't be cloned, so the far ground is rebuilt from rays: rings of blocks around the exit
+	-- portal, small close up and bigger far away, colored like the terrain material.
+	local terrainRP = RaycastParams.new()
+	terrainRP.FilterType = Enum.RaycastFilterType.Include
+	terrainRP.IgnoreWater = true
+
+	local function buildTerrain(Wd, exitCF)
+		if not WIN.FarTerrain then return end
+		local terrain = workspace.Terrain
+		terrainRP.FilterDescendantsInstances = { terrain }
+		local token = Wd.TileToken
+		local center, fwd = exitCF.Position, exitCF.LookVector
+		local flat = Vector3.new(fwd.X, 0, fwd.Z)
+		local full = math.abs(fwd.Y) > 0.5 or flat.Magnitude < 0.3
+		if flat.Magnitude < 0.05 then flat = Vector3.new(0, 0, -1) end
+		local f = math.atan2(flat.X, flat.Z)
+		local y0 = center.Y + 700
+
+		-- is there any terrain at all? (cheap probe)
+		local any = false
+		for i = 0, 11 do
+			local th = i * math.pi / 6
+			local p = center + Vector3.new(math.sin(th), 0, math.cos(th)) * 60
+			if workspace:Raycast(Vector3.new(p.X, y0, p.Z), Vector3.new(0, -2400, 0), terrainRP) then any = true break end
+		end
+		if not any then return end
+
+		local made = 0
+		local r = 3
+		while r < 800 do
+			local spacing = math.max(10, r * 0.2)
+			local span = full and (math.pi * 2) or math.rad(200)
+			local segs = math.max(4, math.ceil(span * (r + spacing / 2) / spacing))
+			for s = 0, segs - 1 do
+				local th = f - span / 2 + (s + 0.5) * span / segs
+				local dirv = Vector3.new(math.sin(th), 0, math.cos(th))
+				local pos = center + dirv * (r + spacing / 2)
+				local hit = workspace:Raycast(Vector3.new(pos.X, y0, pos.Z), Vector3.new(0, -2400, 0), terrainRP)
+				if hit then
+					local tile = Instance.new("Part")
+					tile.Name = "TerrainTile"
+					tile.Size = Vector3.new(span * (r + spacing / 2) / segs * 1.05, 40, spacing * 1.05)
+					local c = Vector3.new(pos.X, hit.Position.Y - 20, pos.Z)
+					tile.CFrame = CFrame.lookAt(c, c + dirv)
+					tile.Material = Enum.Material.SmoothPlastic
+					local okC, col = pcall(function() return terrain:GetMaterialColor(hit.Material) end)
+					tile.Color = (okC and col) or Color3.fromRGB(110, 140, 90)
+					anchorClone(tile)
+					if Wd.TileToken ~= token or not Wd.WM.Parent then return end
+					tile.Parent = Wd.WM
+					Wd.Tiles[#Wd.Tiles + 1] = tile
+				end
+				made += 1
+				if made % 40 == 0 then
+					task.wait()
+					if Wd.TileToken ~= token or not Wd.WM.Parent then return end
+				end
+			end
+			r = r + spacing
+		end
+	end
+
+	-- copies of both portals go into the view, so you see the portal rim (and the dark opening) in the picture
+	local function addPortalCopies(Wd)
+		-- only the OTHER portal (the one you see from the exit). The exit portal itself sits at the camera
+		-- and its dark opening used to fill the whole picture, turning both portals black.
+		local P = Wd.P
+		if P and P.part.Parent then
+			for _, src in ipairs({ P.part }) do
+				if src and src.Parent and not Wd.PortalCl[src] then
+					local cl = makeClone(src)
+					if cl then
+						cl.Size = src.Size
+						cl.CFrame = src.CFrame
+						cl.Transparency = 0
+						cl.Parent = Wd.WM
+						Wd.PortalCl[src] = cl
+					end
+				end
+			end
+		end
+	end
+
+	local shadowRP = RaycastParams.new()
+	shadowRP.FilterType = Enum.RaycastFilterType.Exclude
+
+	-- moving things (players, NPCs, loose parts) stay in sync
+	local function syncWorld(Wd)
+		for orig, cl in pairs(Wd.Movers) do
+			if orig.Parent then
+				if cl.CFrame ~= orig.CFrame then cl.CFrame = orig.CFrame end
+			else
+				Wd.Movers[orig] = nil
+			end
+		end
+		for orig, cl in pairs(Wd.PortalCl) do
+			if orig.Parent then
+				cl.CFrame = orig.CFrame
+				if cl.Size ~= orig.Size then cl.Size = orig.Size end
+				if cl.Color ~= orig.Color then cl.Color = orig.Color end
+			end
+		end
+		for model, c in pairs(Wd.Chars) do
+			for orig, cl in pairs(c.map) do
+				if orig.Parent then
+					if cl.CFrame ~= orig.CFrame then cl.CFrame = orig.CFrame end
+					local t = math.max(orig.Transparency, orig.LocalTransparencyModifier)
+					if model == lp.Character then t = orig.Transparency end  -- show your full body
+					if cl.Transparency ~= t then cl.Transparency = t end
+				elseif cl.Transparency ~= 1 then
+					cl.Transparency = 1
+				end
+			end
+			-- fake shadow on the ground under them
+			local root = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+			local shown = false
+			if WIN.BlobShadows and root then
+				shadowRP.FilterDescendantsInstances = { model, fxFolder, C() }
+				local hit = workspace:Raycast(root.Position, Vector3.new(0, -30, 0), shadowRP)
+				if hit then
+					local h = root.Position.Y - hit.Position.Y
+					local pos = hit.Position + hit.Normal * 0.04
+					local upRef = (math.abs(hit.Normal.Y) > 0.95) and Vector3.zAxis or Vector3.yAxis
+					c.shadow.CFrame = CFrame.lookAt(pos, pos + hit.Normal, upRef) * CFrame.Angles(0, math.pi / 2, 0)
+					c.shadow.Transparency = math.clamp(0.45 + h / 30, 0.45, 1)
+					shown = true
+				end
+			end
+			if not shown then c.shadow.Transparency = 1 end
+		end
+	end
+
+	-- EXACT window: the view camera sits where your eye would be on the other side and
+	-- looks straight out of the exit portal. The picture is then placed on the portal so
+	-- its center is right in front of your eye. Turning your camera changes nothing
+	-- (like a real window); moving does, and the other side stays put in the world.
+	local MAX_TV = math.tan(math.rad(59))
+	local MAX_TH = math.tan(math.rad(80))
+	local function updateView(Wd, exitCF)
+		local cam = C()
+		local camCF = cam.CFrame
+		local pcf = Wd.Part.CFrame
+		local rel = pcf:PointToObjectSpace(camCF.Position)
+		local pz = -rel.Z
+		local dist = (camCF.Position - pcf.Position).Magnitude
+
+		local visible = pz > 0.05 and dist < WIN.MaxViewDistance
+		if visible and dist > 8 then
+			visible = false
+			for _, off in ipairs(SAMPLE) do
+				local _, onScreen = cam:WorldToViewportPoint(pcf:PointToWorldSpace(off))
+				if onScreen then visible = true break end
+			end
+		end
+		showWindow(Wd, visible)
+		if not visible then return false end
+
+		-- your eye as seen on the portal: he = to the right, ve = up (studs from the center)
+		local he, ve = -rel.X, rel.Y
+		local halfH = math.min(math.abs(ve) + H * 0.5, pz * MAX_TV)
+		local halfW = math.min(math.abs(he) + W * 0.5, pz * MAX_TH)
+		local fov = math.deg(2 * math.atan(halfH / pz))
+
+		-- sharpness: about one canvas pixel per screen pixel (closer = more pixels), within the caps
+		local need = H * cam.ViewportSize.Y / (2 * math.max(dist, 1.5) * math.tan(math.rad(cam.FieldOfView) / 2)) * 1.0
+		local want = RES_STEPS[1]
+		for _, s in ipairs(RES_STEPS) do
+			if s <= WIN.MaxResolution then
+				want = s
+				if s >= need then break end
+			end
+		end
+		-- the (oversized) picture itself may not get absurdly big
+		local limit = 4096 * H / (2 * math.max(halfW, halfH, 0.5))
+		local cap = RES_STEPS[1]
+		for _, s in ipairs(RES_STEPS) do
+			if s <= limit then cap = s end
+		end
+		want = math.min(want, cap)
+		if quality < 1 then
+			local lim = want * quality
+			local q = RES_STEPS[1]
+			for _, s in ipairs(RES_STEPS) do if s <= lim then q = s end end
+			want = math.min(want, q)
+		end
+		if want > Wd.Res or want < Wd.Res * 0.6 or Wd.Res > cap then setRes(Wd, want) end
+		local PX = Wd.PX
+
+		local eye = (exitCF * CFrame.new(-rel.X, rel.Y, pz)).Position
+		local vcf = CFrame.lookAt(eye, eye + exitCF.LookVector, exitCF.UpVector)
+		Wd.VCam.FieldOfView = fov
+		Wd.VCam.CFrame = vcf
+		Wd.SkyCam.FieldOfView = fov
+		Wd.SkyCam.CFrame = vcf
+
+		local size = UDim2.fromOffset(halfW * 2 * PX, halfH * 2 * PX)
+		local pos = UDim2.new(0.5, he * PX, 0.5, -ve * PX)
+		Wd.VF.Size, Wd.VF.Position = size, pos
+		Wd.SkyVF.Size, Wd.SkyVF.Position = size, pos
+
+		-- the sky box travels with the camera so it always looks infinitely far away
+		local at = CFrame.new(eye)
+		for _, s in ipairs(Wd.SkyParts) do s.part.CFrame = at * s.off end
+		return true
+	end
+
+	local warned = {}
+	local qT = 0
+	RunService:BindToRenderStep("PortalGunWindows" .. INST, Enum.RenderPriority.Camera.Value + 1, function(dt)
+		dtAvg = dtAvg + (dt - dtAvg) * 0.05
+		qT = qT + dt
+		if qT > 1 then
+			qT = 0
+			if dtAvg > 1 / 32 then quality = math.max(0.25, quality * 0.7)
+			elseif dtAvg < 1 / 52 then quality = math.min(1, quality * 1.25) end
+		end
+		-- remove windows of portals that were closed or replaced
+		for P, Wd in pairs(windows) do
+			if portals[P.key] ~= P or not P.part.Parent then
+				destroyWindow(Wd)
+				windows[P] = nil
+			end
+		end
+
+		local b, y = portals.blue, portals.yellow
+		for _, P in pairs(portals) do
+			local ok, err = pcall(function()
+				local Wd = windows[P]
+				if not Wd then
+					Wd = build(P)
+					windows[P] = Wd
+				end
+				local O = (P == b) and y or b
+				if not O or os.clock() - Wd.Born < WIN.OpenDelay then
+					showWindow(Wd, false)
+					return
+				end
+				if Wd.GhostVer ~= passThrough.version then   -- something entered/left a portal: update now
+					Wd.GhostVer = passThrough.version
+					Wd.NextRefresh = 0
+				end
+				local exitCF = O.part.CFrame * OFFSET
+				if Wd.Exit ~= O then   -- other portal moved: start over
+					Wd.Exit = O
+					clearClones(Wd)
+					task.spawn(function()
+						local okT, errT = pcall(buildTerrain, Wd, exitCF)
+						if not okT and not warned[errT] then
+							warned[errT] = true
+							warn("[Portal terrain] " .. tostring(errT))
+						end
+					end)
+				end
+				if updateView(Wd, exitCF) then
+					if os.clock() >= Wd.NextRefresh then refresh(Wd, exitCF) end
+					processPending(Wd)
+					addPortalCopies(Wd)
+					syncWorld(Wd)
+				end
+			end)
+			if not ok and not warned[err] then
+				warned[err] = true
+				warn("[Portal window] " .. tostring(err))
+			end
+		end
+	end)
+
+	return function()
+		pcall(function() RunService:UnbindFromRenderStep("PortalGunWindows" .. INST) end)
+		for P, Wd in pairs(windows) do
+			destroyWindow(Wd)
+			windows[P] = nil
+		end
+	end
+end
+local stopPortalWindows = setupPortalWindows()
+
+local function cleanupThis()
 	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+	pcall(stopPortalWindows)
+	pcall(passThrough.stop)
 	unbindButtons()
 	clearPortals()
 	releaseGrab()
 	pcall(function() if r6.rs then r6.rs.C0, r6.ls.C0, r6.nk.C0 = r6.rs0, r6.ls0, r6.nk0 end end)
 	pcall(function() gui:Destroy() end)
 	pcall(function() fxFolder:Destroy() end)
-	pcall(function() if tool then tool:Destroy() end end)
+	for _, t in ipairs(tools) do pcall(function() t:Destroy() end) end
+end
+_G.PortalGunCleanups = _G.PortalGunCleanups or {}
+table.insert(_G.PortalGunCleanups, cleanupThis)
+_G.PortalGunCleanup = function()
+	for _, f in ipairs(_G.PortalGunCleanups) do pcall(f) end
+	_G.PortalGunCleanups = {}
+	_G.PortalGunCount = 0
 	_G.PortalGunCleanup = nil
 end
