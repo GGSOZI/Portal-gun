@@ -2518,6 +2518,9 @@ local function setupPortalWindows()
 		BlobShadows = true,     -- fake round shadows under players / NPCs in the view
 		FarTerrain = true,      -- draw a simple copy of the terrain (terrain can't be cloned into a view)
 		MinAngular = 0.003,     -- skip parts that would be smaller than ~3 pixels
+		PastedViewpoint = true, -- true: the view camera sits at your mapped eye and looks at the exit portal's center,
+		                        -- with the FOV fitted to the oval (the viewpoint from the pasted Delta script).
+		                        -- false: the old exact off-axis window.
 	}
 	-- which skybox image goes on which side. If your sky looks turned or flipped,
 	-- swap the prop names around or change the up vectors here.
@@ -3035,9 +3038,16 @@ local function setupPortalWindows()
 		local cam = C()
 		local camCF = cam.CFrame
 		local pcf = Wd.Part.CFrame
-		local rel = pcf:PointToObjectSpace(camCF.Position)
+		-- the eye is pinned to your body, not the camera, so turning / orbiting the camera never moves the view
+		local eyeWorld = camCF.Position
+		if WIN.PastedViewpoint then
+			local ch = lp.Character
+			local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+			if hrp then eyeWorld = hrp.Position + Vector3.new(0, 1.5, 0) end
+		end
+		local rel = pcf:PointToObjectSpace(eyeWorld)
 		local pz = -rel.Z
-		local dist = (camCF.Position - pcf.Position).Magnitude
+		local dist = (eyeWorld - pcf.Position).Magnitude
 
 		local visible = pz > 0.05 and dist < WIN.MaxViewDistance
 		if visible and dist > 8 then
@@ -3055,6 +3065,17 @@ local function setupPortalWindows()
 		local halfH = math.min(math.abs(ve) + H * 0.5, pz * MAX_TV)
 		local halfW = math.min(math.abs(he) + W * 0.5, pz * MAX_TH)
 		local fov = math.deg(2 * math.atan(halfH / pz))
+		local eye = (exitCF * CFrame.new(-rel.X, rel.Y, pz)).Position
+		local vcf
+		if WIN.PastedViewpoint then
+			-- picture is exactly the oval: no oversize, no offset. The camera aims at the exit portal's center.
+			halfH, halfW, he, ve = H * 0.5, W * 0.5, 0, 0
+			local d = math.max((eye - exitCF.Position).Magnitude, 0.3)
+			fov = math.clamp(math.deg(2 * math.atan((H * 0.5) / d)), 8, 120)
+			vcf = CFrame.lookAt(eye, exitCF.Position, exitCF.UpVector)
+		else
+			vcf = CFrame.lookAt(eye, eye + exitCF.LookVector, exitCF.UpVector)
+		end
 
 		-- sharpness: about one canvas pixel per screen pixel (closer = more pixels), within the caps
 		local need = H * cam.ViewportSize.Y / (2 * math.max(dist, 1.5) * math.tan(math.rad(cam.FieldOfView) / 2)) * 1.0
@@ -3081,8 +3102,6 @@ local function setupPortalWindows()
 		if want > Wd.Res or want < Wd.Res * 0.6 or Wd.Res > cap then setRes(Wd, want) end
 		local PX = Wd.PX
 
-		local eye = (exitCF * CFrame.new(-rel.X, rel.Y, pz)).Position
-		local vcf = CFrame.lookAt(eye, eye + exitCF.LookVector, exitCF.UpVector)
 		Wd.VCam.FieldOfView = fov
 		Wd.VCam.CFrame = vcf
 		Wd.SkyCam.FieldOfView = fov
